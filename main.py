@@ -9,7 +9,12 @@ from uuid import uuid4
 from typing import Iterable
 from urllib.parse import urlparse
 from config.transcriber import transcribe_all
-from utils.audio_processor import cleanup_chunks, get_youtube_transcript, process_start
+from utils.audio_processor import (
+    YouTubeBlockedError,
+    cleanup_chunks,
+    get_youtube_transcript,
+    process_start,
+)
 from config.translator import summarize, generate_title
 from config.extractor import extract_action_items, extract_key_moments, extract_key_points
 from config.vector_store import build_vector_store, delete_vector_store
@@ -163,6 +168,8 @@ def process_video(request: VideoRequest):
         return analyze_source(request.url)
     except HTTPException:
         raise
+    except YouTubeBlockedError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

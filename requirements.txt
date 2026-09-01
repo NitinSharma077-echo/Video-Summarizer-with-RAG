@@ -1,6 +1,7 @@
 # Audio processing
 pydub
 yt-dlp
+youtube-transcript-api
 
 # PDF generation
 reportlab

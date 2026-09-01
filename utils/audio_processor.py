@@ -44,37 +44,179 @@ class QuietLogger:
         pass
 
 
+class YouTubeBlockedError(RuntimeError):
+    """YouTube refused automated access (bot check / login wall)."""
+
+
+YT_BLOCKED_MESSAGE = (
+    "YouTube is blocking automated access from this server ('Sign in to confirm "
+    "you're not a bot'). Download the video and upload the file directly, use a "
+    "non-YouTube URL, or configure YouTube cookies on the backend via the "
+    "YTDLP_COOKIES (file path) or YTDLP_COOKIES_CONTENT (cookies.txt contents) "
+    "environment variable."
+)
+
+_BOT_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "confirm you’re not a bot",
+    "this content isn’t available",
+    "login required",
+    "account cookies",
+)
+
+
+def _is_bot_challenge(err) -> bool:
+    return any(marker in str(err).lower() for marker in _BOT_MARKERS)
+
+
+def _cookiefile() -> Optional[str]:
+    """A cookies.txt path from env, if the operator supplied one."""
+    path = (os.getenv("YTDLP_COOKIES") or "").strip()
+    if path and os.path.exists(path):
+        return path
+    content = os.getenv("YTDLP_COOKIES_CONTENT")
+    if content and content.strip():
+        cached = os.path.join(download_audio, "yt_cookies.txt")
+        try:
+            if not os.path.exists(cached) or os.path.getsize(cached) != len(content):
+                with open(cached, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+        except OSError:
+            return None
+        return cached
+    return None
+
+
+def _player_clients() -> list:
+    raw = os.getenv("YTDLP_PLAYER_CLIENT", "android,web_safari,mweb,tv,web")
+    return [c.strip() for c in raw.split(",") if c.strip()]
+
+
+def _ydl_opts(**extra) -> dict:
+    """Common yt-dlp options: quiet, retries, alternate player clients, cookies."""
+    opts = {
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+        "logger": QuietLogger(),
+        "retries": 3,
+        "extractor_retries": 3,
+        "socket_timeout": 30,
+        "extractor_args": {"youtube": {"player_client": _player_clients()}},
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+    }
+    cookiefile = _cookiefile()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    opts.update(extra)
+    return opts
+
+
+def _video_id(url: str) -> Optional[str]:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host in {"youtu.be"}:
+        return parsed.path.lstrip("/").split("/")[0] or None
+    if "youtube" in host:
+        if parsed.path.startswith(("/shorts/", "/embed/", "/live/")):
+            return parsed.path.split("/")[2] or None
+        for pair in parsed.query.split("&"):
+            if pair.startswith("v="):
+                return pair[2:] or None
+    return None
+
+
+def _transcript_via_api(url: str) -> Optional[str]:
+    """Fallback caption fetch that doesn't go through the full yt-dlp extractor.
+
+    Works with both youtube-transcript-api v1.x (``YouTubeTranscriptApi().fetch``)
+    and the older ``YouTubeTranscriptApi.get_transcript`` classmethod.
+    """
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+    except ImportError:
+        return None
+    video_id = _video_id(url)
+    if not video_id:
+        return None
+
+    langs = ["en", "en-US", "en-GB"]
+    attempts = []
+    try:
+        api = YouTubeTranscriptApi()
+        if hasattr(api, "fetch"):
+            attempts.append(lambda: api.fetch(video_id, languages=langs))
+            attempts.append(lambda: api.fetch(video_id))
+    except Exception:
+        pass
+    if hasattr(YouTubeTranscriptApi, "get_transcript"):
+        attempts.append(lambda: YouTubeTranscriptApi.get_transcript(video_id, languages=langs))
+        attempts.append(lambda: YouTubeTranscriptApi.get_transcript(video_id))
+
+    for attempt in attempts:
+        try:
+            result = attempt()
+        except Exception:
+            continue
+        parts = []
+        for segment in result:
+            text = getattr(segment, "text", None)
+            if text is None and isinstance(segment, dict):
+                text = segment.get("text", "")
+            if text and text.strip():
+                parts.append(text.strip())
+        joined = "\n".join(parts).strip()
+        if joined:
+            return joined
+    return None
+
+
 def download_youtube_audio(url: str) -> Optional[str]:
     output_path=os.path.join(download_audio, '%(id)s.%(ext)s')
-    with yt_dlp.YoutubeDL({"quiet": True, "noprogress": True, "logger": QuietLogger()}) as ydl:
-        info = ydl.extract_info(url, download=False)
-        cached_mp3 = os.path.join(download_audio, f"{info['id']}.mp3")
-        if os.path.exists(cached_mp3):
-            return cached_mp3
+    try:
+        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+            cached_mp3 = os.path.join(download_audio, f"{info['id']}.mp3")
+            if os.path.exists(cached_mp3):
+                return cached_mp3
+    except Exception as e:
+        if _is_bot_challenge(e):
+            raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
+        raise
 
-    ydl_opts={
-        "format": "bestaudio/best",
-        "outtmpl":output_path,
-        "postprocessors":[
+    ydl_opts = _ydl_opts(
+        format="bestaudio/best",
+        outtmpl=output_path,
+        postprocessors=[
             {
-                "key":"FFmpegExtractAudio",
-                "preferredcodec":"mp3",
-                "preferredquality":"192"
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
             }
         ],
-        "quiet":True,
-        "noprogress": True,
-        "no_warnings":True,
-        "logger": QuietLogger(),
-        "progress_hooks": [],
-        "windowsfilenames": True,
-        "ignoreerrors":False,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info=ydl.extract_info(url,download=True)
-        downloaded_path=ydl.prepare_filename(info)
-        filename=os.path.splitext(downloaded_path)[0]+".mp3"
-        return filename
+        progress_hooks=[],
+        windowsfilenames=True,
+        ignoreerrors=False,
+    )
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info=ydl.extract_info(url,download=True)
+            downloaded_path=ydl.prepare_filename(info)
+            filename=os.path.splitext(downloaded_path)[0]+".mp3"
+            return filename
+    except Exception as e:
+        if _is_bot_challenge(e):
+            raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
+        raise
 
 
 def _subtitle_candidates(info: dict):
@@ -126,8 +268,19 @@ def _vtt_to_text(raw_text: str) -> str:
 
 
 def get_youtube_transcript(url: str) -> Optional[str]:
-    with yt_dlp.YoutubeDL({"quiet": True, "noprogress": True, "logger": QuietLogger()}) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = None
+    try:
+        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        # yt-dlp couldn't even read the metadata (often the bot wall). Try the
+        # lighter caption API before giving up so the audio path can take over.
+        api_text = _transcript_via_api(url)
+        if api_text:
+            return api_text
+        if _is_bot_challenge(e):
+            raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
+        return None
 
     transcript_path = os.path.join(download_audio, f"{info['id']}_transcript.txt")
     if os.path.exists(transcript_path):
@@ -142,7 +295,10 @@ def get_youtube_transcript(url: str) -> Optional[str]:
         subtitle_url = candidate.get("url")
         if not subtitle_url:
             continue
-        raw_text = _download_text(subtitle_url)
+        try:
+            raw_text = _download_text(subtitle_url)
+        except Exception:
+            continue
         if candidate.get("ext") == "json3":
             transcript = _json3_to_text(raw_text)
         else:
@@ -153,7 +309,8 @@ def get_youtube_transcript(url: str) -> Optional[str]:
                 handle.write(transcript)
             return transcript
 
-    return None
+    # No usable captions from yt-dlp metadata — last try via the caption API.
+    return _transcript_via_api(url)
 
 
 def convert_to_wave(input_path:str):
