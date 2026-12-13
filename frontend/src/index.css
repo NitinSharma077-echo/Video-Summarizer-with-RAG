@@ -1,15 +1,26 @@
 :root {
-  color-scheme: dark;
+  font-family: "Inter", "Segoe UI", Arial, sans-serif;
+  color: #282722;
+  background: #f8f7f2;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  --paper: #f8f7f2;
+  --card: #fffefa;
+  --ink: #282722;
+  --muted: #65645c;
+  --line: #d9d7cc;
+  --accent: #a43d23;
+  --serif: "Baskervville", Georgia, "Times New Roman", serif;
 }
-
-body {
-  margin: 0;
-}
-
-#root {
-  min-height: 100vh;
-}
+* { box-sizing: border-box; }
+body, h1, h2, h3, p { margin: 0; }
+button, input { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+button { cursor: pointer; color: inherit; }
+button:disabled { cursor: default; opacity: .65; }
+a { color: inherit; }
+:focus-visible { outline: 3px solid #2f6969; outline-offset: 3px; }
+svg { flex-shrink: 0; }
+#root { min-height: 100vh; }
+::selection { background: #f3c1a5; }

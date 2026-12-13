@@ -2,9 +2,13 @@ import yt_dlp
 from pydub import AudioSegment
 from typing import Optional
 import os
+from hashlib import sha256
+from html import unescape
 import json
 import re
 import subprocess
+from tempfile import TemporaryDirectory
+import time
 import urllib.request
 from urllib.parse import urlparse
 download_audio='downloads'
@@ -46,6 +50,10 @@ class QuietLogger:
 
 class YouTubeBlockedError(RuntimeError):
     """YouTube refused automated access (bot check / login wall)."""
+
+
+class MediaInputError(ValueError):
+    """The supplied recording could not be read."""
 
 
 YT_BLOCKED_MESSAGE = (
@@ -96,6 +104,8 @@ def _player_clients() -> list:
 def _ydl_opts(**extra) -> dict:
     """Common yt-dlp options: quiet, retries, alternate player clients, cookies."""
     opts = {
+        "noplaylist": True,
+        "playlistend": 1,
         "quiet": True,
         "noprogress": True,
         "no_warnings": True,
@@ -126,7 +136,7 @@ def _video_id(url: str) -> Optional[str]:
     host = (parsed.hostname or "").lower()
     if host in {"youtu.be"}:
         return parsed.path.lstrip("/").split("/")[0] or None
-    if "youtube" in host:
+    if host == "youtube.com" or host.endswith(".youtube.com"):
         if parsed.path.startswith(("/shorts/", "/embed/", "/live/")):
             return parsed.path.split("/")[2] or None
         for pair in parsed.query.split("&"):
@@ -180,42 +190,51 @@ def _transcript_via_api(url: str) -> Optional[str]:
     return None
 
 
-def download_youtube_audio(url: str) -> Optional[str]:
-    output_path=os.path.join(download_audio, '%(id)s.%(ext)s')
+def download_youtube_audio(url: str) -> str:
+    media_id = sha256(url.encode()).hexdigest()
+    cached_mp3 = os.path.join(download_audio, f"{media_id}.mp3")
+    if os.path.isfile(cached_mp3) and os.path.getsize(cached_mp3) > 0:
+        return cached_mp3
     try:
-        with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-            info = ydl.extract_info(url, download=False)
-            cached_mp3 = os.path.join(download_audio, f"{info['id']}.mp3")
-            if os.path.exists(cached_mp3):
-                return cached_mp3
+        # Only publish the cache entry after conversion completes. Keeping
+        # intermediate files here lets Windows release them before cleanup.
+        with TemporaryDirectory(dir=download_audio, prefix=".media-", ignore_cleanup_errors=True) as staging:
+            ydl_opts = _ydl_opts(
+                format="bestaudio/best",
+                outtmpl=os.path.join(staging, "source.%(ext)s"),
+                windowsfilenames=True,
+                ignoreerrors=False,
+            )
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                downloaded = ydl.prepare_filename(info)
+            if not os.path.isfile(downloaded):
+                raise MediaInputError("The link did not provide a downloadable audio track.")
+            encoded = downloaded
+            if not downloaded.lower().endswith(".mp3"):
+                encoded = os.path.join(staging, "audio.mp3")
+                conversion = subprocess.run([
+                    get_ffmpeg_binary(), "-nostdin", "-loglevel", "error", "-y",
+                    "-i", downloaded, "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-b:a", "192k", encoded,
+                ], capture_output=True)
+                if conversion.returncode:
+                    raise MediaInputError("Could not decode an audio track from this link.")
+            if not os.path.isfile(encoded) or os.path.getsize(encoded) == 0:
+                raise MediaInputError("The link did not provide a downloadable audio track.")
+            for attempt in range(6):
+                try:
+                    os.replace(encoded, cached_mp3)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 5:
+                        raise
+                    time.sleep(0.1 * 2 ** attempt)
+            return cached_mp3
     except Exception as e:
         if _is_bot_challenge(e):
             raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
-        raise
-
-    ydl_opts = _ydl_opts(
-        format="bestaudio/best",
-        outtmpl=output_path,
-        postprocessors=[
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-        progress_hooks=[],
-        windowsfilenames=True,
-        ignoreerrors=False,
-    )
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info=ydl.extract_info(url,download=True)
-            downloaded_path=ydl.prepare_filename(info)
-            filename=os.path.splitext(downloaded_path)[0]+".mp3"
-            return filename
-    except Exception as e:
-        if _is_bot_challenge(e):
-            raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
+        if isinstance(e, yt_dlp.utils.DownloadError):
+            raise MediaInputError("Could not read this video URL. Check the link or upload the recording directly.") from e
         raise
 
 
@@ -223,12 +242,11 @@ def _subtitle_candidates(info: dict):
     preferred_languages = ("en", "en-US", "en-GB")
     subtitle_groups = (info.get("subtitles") or {}, info.get("automatic_captions") or {})
 
-    for subtitles in subtitle_groups:
-        for language in preferred_languages:
-            if language in subtitles:
-                yield from subtitles[language]
-        for tracks in subtitles.values():
-            yield from tracks
+    languages = dict.fromkeys((*preferred_languages, *(lang for group in subtitle_groups for lang in group)))
+    for language in languages:
+        for group in subtitle_groups:
+            for ext in ("json3", "vtt"):
+                yield from (track for track in group.get(language, []) if track.get("ext") == ext)
 
 
 def _download_text(url: str) -> str:
@@ -262,9 +280,10 @@ def _vtt_to_text(raw_text: str) -> str:
             continue
         cleaned = re.sub(r"<[^>]+>", "", stripped)
         cleaned = " ".join(cleaned.split())
-        if cleaned:
+        cleaned = unescape(cleaned)
+        if cleaned and (not lines or cleaned != lines[-1]):
             lines.append(cleaned)
-    return "\n".join(dict.fromkeys(lines))
+    return "\n".join(lines)
 
 
 def get_youtube_transcript(url: str) -> Optional[str]:
@@ -282,27 +301,31 @@ def get_youtube_transcript(url: str) -> Optional[str]:
             raise YouTubeBlockedError(YT_BLOCKED_MESSAGE) from e
         return None
 
-    transcript_path = os.path.join(download_audio, f"{info['id']}_transcript.txt")
+    if not info or info.get("_type") in {"playlist", "multi_video"}:
+        raise MediaInputError("Paste a link to one recording instead of a playlist.")
+    video_id = _video_id(url)
+    cache_id = video_id if video_id and re.fullmatch(r"[\w-]{11}", video_id) else sha256(url.encode()).hexdigest()
+    transcript_path = os.path.join(download_audio, f"{cache_id}_transcript.txt")
     if os.path.exists(transcript_path):
         with open(transcript_path, "r", encoding="utf-8") as handle:
             cached_transcript = handle.read().strip()
         if cached_transcript:
             return cached_transcript
 
-    candidates = list(_subtitle_candidates(info))
-    candidates.sort(key=lambda item: 0 if item.get("ext") == "json3" else 1)
-    for candidate in candidates:
+    for candidate in _subtitle_candidates(info):
         subtitle_url = candidate.get("url")
         if not subtitle_url:
             continue
         try:
             raw_text = _download_text(subtitle_url)
+            if candidate.get("ext") == "json3":
+                transcript = _json3_to_text(raw_text)
+            elif raw_text.lstrip("\ufeff \r\n").startswith("WEBVTT"):
+                transcript = _vtt_to_text(raw_text.lstrip("\ufeff"))
+            else:
+                continue
         except Exception:
             continue
-        if candidate.get("ext") == "json3":
-            transcript = _json3_to_text(raw_text)
-        else:
-            transcript = _vtt_to_text(raw_text)
         transcript = transcript.strip()
         if transcript:
             with open(transcript_path, "w", encoding="utf-8") as handle:
@@ -357,18 +380,16 @@ def create_wav_chunks(input_path: str, chunk_minutes: int = 5):
         "-reset_timestamps", "1",
         chunk_pattern,
     ]
-    completed = subprocess.run(command, capture_output=True, text=True)
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip() or "ffmpeg failed to process the file."
-        raise RuntimeError(detail)
+    completed = subprocess.run(command, capture_output=True)
 
     chunks = [
         os.path.join(chunk_dir, filename)
         for filename in sorted(os.listdir(chunk_dir))
         if filename.startswith(chunk_prefix) and filename.endswith(".wav")
     ]
-    if not chunks:
-        raise RuntimeError("No audio chunks were created from the video.")
+    if completed.returncode != 0 or not chunks:
+        cleanup_chunks(chunks)
+        raise MediaInputError("Could not decode an audio track. Choose a playable recording with speech.")
     return chunks
     
 def cleanup_chunks(chunks):

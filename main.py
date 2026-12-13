@@ -1,15 +1,20 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from asyncio import Lock
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, HttpUrl, StringConstraints
+import logging
 import os
 import re
 import shutil
+import traceback
 from pathlib import Path
 from uuid import uuid4
-from typing import Iterable
-from urllib.parse import urlparse
+from typing import Annotated, Iterable
+from urllib.parse import quote, urlparse
 from config.transcriber import transcribe_all
 from utils.audio_processor import (
+    MediaInputError,
     YouTubeBlockedError,
     cleanup_chunks,
     get_youtube_transcript,
@@ -18,11 +23,12 @@ from utils.audio_processor import (
 from config.translator import summarize, generate_title
 from config.extractor import extract_action_items, extract_key_moments, extract_key_points
 from config.vector_store import build_vector_store, delete_vector_store
-from config.ragEngine import rag_answer
+from config.ragEngine import answer_with_sources
 from config.pdf_export import build_transcript_pdf
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI()
+app = FastAPI(title="Video Insight Studio")
+api = APIRouter()
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,15 +39,32 @@ app.add_middleware(
 )
 
 
-@app.get("/health")
+@api.get("/health")
 def health():
     return {"status": "ok"}
 
 class VideoRequest(BaseModel):
-    url: str
+    url: HttpUrl
+
+class PreviousTurn(BaseModel):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
 
 class ChatRequest(BaseModel):
-    query: str
+    query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    previous_turn: PreviousTurn | None = None
+
+class TranscriptEvidence(BaseModel):
+    passage: int
+    quote: str
+    start: int | None
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    grounded: bool
+    sources: list[TranscriptEvidence]
 
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
@@ -58,6 +81,7 @@ AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
 # recently analyzed video/audio is what /chat, /download/transcript and
 # /download/media operate on.
 SESSION = {
+    "analysis_id": None,
     "title": "",
     "transcript": "",
     "summary": "",
@@ -67,6 +91,23 @@ SESSION = {
     "media_path": None,
     "media_name": None,
 }
+
+session_lock = Lock()
+
+
+async def active_session(analysis_id: str | None = None):
+    # Keep the media file and index alive through the entire response, including downloads.
+    async with session_lock:
+        if analysis_id is not None and analysis_id != SESSION["analysis_id"]:
+            raise HTTPException(409, "This analysis has ended. Start a new session to analyze another recording.")
+        yield
+
+
+def service_error(exc: Exception, detail: str):
+    # Provider errors can include credentials or request payloads.
+    last = traceback.extract_tb(exc.__traceback__)[-1]
+    logging.getLogger(__name__).error("%s (%s in %s:%s)", detail, type(exc).__name__, Path(last.filename).name, last.lineno)
+    return HTTPException(status_code=503, detail=detail)
 
 
 def validate_extension(filename: str, allowed_extensions: Iterable[str] = ALLOWED_EXTENSIONS) -> str:
@@ -128,7 +169,7 @@ def analyze_source(source: str, media_path: str = None, media_name: str = None):
             media_path = audio_path
 
     if not transcript or not transcript.strip():
-        raise ValueError("Could not extract any speech from this source. Try a different file or URL.")
+        raise MediaInputError("Could not extract any speech from this source. Try a different file or URL.")
 
     title = generate_title(transcript)
     summary = summarize(transcript)
@@ -142,6 +183,7 @@ def analyze_source(source: str, media_path: str = None, media_name: str = None):
     _cleanup_previous_media(keep_path=media_path)
 
     SESSION.update(
+        analysis_id=uuid4().hex,
         title=title,
         transcript=transcript,
         summary=summary,
@@ -152,29 +194,33 @@ def analyze_source(source: str, media_path: str = None, media_name: str = None):
         media_name=media_name or (os.path.basename(media_path) if media_path else None),
     )
 
-    return {
-        "title": title,
-        "transcript": transcript,
-        "summary": summary,
-        "action_items": action_items,
-        "key_moments": key_moments,
-        "key_points": key_points,
-        "media_available": bool(media_path and os.path.exists(media_path)),
-    }
+    return analysis_result()
 
-@app.post("/process")
+
+def analysis_result():
+    fields = ("analysis_id", "title", "transcript", "summary", "action_items", "key_moments", "key_points")
+    result = {key: SESSION[key] for key in fields}
+    result["media_available"] = bool(SESSION["media_path"] and os.path.isfile(SESSION["media_path"]))
+    return result
+
+
+@api.get("/analysis", dependencies=[Depends(active_session)])
+def read_analysis(analysis_id: str):
+    return analysis_result()
+
+@api.post("/process", dependencies=[Depends(active_session)])
 def process_video(request: VideoRequest):
     try:
-        return analyze_source(request.url)
+        return analyze_source(str(request.url))
     except HTTPException:
         raise
-    except YouTubeBlockedError as e:
-        raise HTTPException(status_code=422, detail=str(e))
+    except (MediaInputError, YouTubeBlockedError) as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise service_error(e, "Could not complete the analysis. Check the transcription, model and index services, then retry.") from e
 
 
-@app.post("/upload")
+@api.post("/upload", dependencies=[Depends(active_session)])
 def upload_video(file: UploadFile = File(...)):
     suffix = validate_extension(file.filename or "")
     upload_path = (UPLOAD_DIR / f"{uuid4().hex}{suffix}").resolve()
@@ -192,27 +238,34 @@ def upload_video(file: UploadFile = File(...)):
     except HTTPException:
         upload_path.unlink(missing_ok=True)
         raise
+    except MediaInputError as e:
+        upload_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except Exception as e:
         upload_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise service_error(e, "Could not complete the analysis. Check the transcription, model and index services, then retry.") from e
 
-@app.post("/chat")
+@api.post("/chat", dependencies=[Depends(active_session)], response_model=ChatResponse)
 def chat(request: ChatRequest):
     if not SESSION["transcript"]:
         raise HTTPException(status_code=400, detail="Process a video or audio file first.")
     try:
-        answer = rag_answer(request.query)
-        return {"answer": answer}
+        previous = request.previous_turn.model_dump() if request.previous_turn else None
+        return answer_with_sources(request.query, previous)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise service_error(e, "Transcript chat is unavailable. Check the model and index services, then retry.") from e
 
 
-@app.post("/reset")
-@app.post("/clear")
+@api.post("/reset", dependencies=[Depends(active_session)])
+@api.post("/clear", dependencies=[Depends(active_session)])
 def reset_session():
-    delete_vector_store()
+    try:
+        delete_vector_store()
+    except Exception as e:
+        raise service_error(e, "Could not clear the transcript index. Please retry.") from e
     _cleanup_previous_media()
     SESSION.update(
+        analysis_id=None,
         title="",
         transcript="",
         summary="",
@@ -226,7 +279,7 @@ def reset_session():
 
 
 
-@app.get("/download/transcript")
+@api.get("/download/transcript", dependencies=[Depends(active_session)])
 def download_transcript():
     if not SESSION["transcript"]:
         raise HTTPException(status_code=404, detail="No transcript available yet. Process a video first.")
@@ -243,11 +296,11 @@ def download_transcript():
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
     )
 
 
-@app.get("/download/media")
+@api.get("/download/media", dependencies=[Depends(active_session)])
 def download_media():
     media_path = SESSION["media_path"]
     if not media_path or not os.path.exists(media_path):
@@ -259,7 +312,21 @@ def download_media():
     return FileResponse(media_path, filename=filename, media_type="application/octet-stream")
 
 
+app.include_router(api)
+app.include_router(api, prefix="/api", include_in_schema=False)
+frontend_build = Path(__file__).resolve().parent / "frontend" / "build"
+if (frontend_build / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=frontend_build, html=True), name="studio")
+
+
 if __name__ == "__main__":
+    import argparse
     import uvicorn
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    parser = argparse.ArgumentParser(description="Run Video Insight Studio")
+    parser.add_argument("--local", action="store_true", help="Use local Whisper, Ollama, embeddings and Chroma on loopback")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8000")))
+    args = parser.parse_args()
+    if args.local:
+        os.environ["STUDIO_LOCAL_ONLY"] = "1"
+        os.environ["DISABLE_OLLAMA"] = "false"
+    uvicorn.run(app, host="127.0.0.1" if args.local else "0.0.0.0", port=args.port)

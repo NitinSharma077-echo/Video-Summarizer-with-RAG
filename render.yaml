@@ -39,9 +39,7 @@ services:
     buildCommand: npm install && npm run build
     staticPublishPath: build
     envVars:
-      # Baked into the bundle at build time. frontend/.env.production carries the
-      # same value so a plain `vite build` also works; the app additionally
-      # falls back to the *.onrender.com backend at runtime if neither is set.
+      # Vite embeds this backend address when building the hosted frontend.
       - key: VITE_API_URL
         value: https://video-summarizer-with-rag-backend1.onrender.com
     routes:

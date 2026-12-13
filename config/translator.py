@@ -5,12 +5,12 @@ from langchain_core.runnables import RunnablePassthrough
 from config.llm import get_llm
 import os
 
-MAX_SUMMARY_CHUNKS = int(os.getenv("SUMMARY_MAX_CHUNKS", "6"))
+MAX_SUMMARY_CHUNKS = max(1, int(os.getenv("SUMMARY_MAX_CHUNKS", "6")))
 MAX_TITLE_CHARS = int(os.getenv("TITLE_MAX_CHARS", "4000"))
 
 def split_transcript(transcript):
     splitter=RecursiveCharacterTextSplitter(
-        separators=[".", "\n"],
+        separators=["\n", ".", " ", ""],
         chunk_size=1000,
         chunk_overlap=200
     )
@@ -29,8 +29,13 @@ def summarize(transcript):
     map_chain=prompt_template|llm|StrOutputParser()
     chunks=split_transcript(transcript)
     if len(chunks) > MAX_SUMMARY_CHUNKS:
-        step = max(1, len(chunks) // MAX_SUMMARY_CHUNKS)
-        chunks = chunks[::step][:MAX_SUMMARY_CHUNKS]
+        last_index = len(chunks) - 1
+        chunks = [
+            chunks[round(i * last_index / max(1, MAX_SUMMARY_CHUNKS - 1))]
+            for i in range(MAX_SUMMARY_CHUNKS)
+        ]
+    if len(chunks) == 1:
+        return map_chain.invoke({"transcript": chunks[0]})
     chunk_summaries=[map_chain.invoke({"transcript":chunk}) for chunk in chunks]
     combine="\n\n".join(chunk_summaries)
     combined_prompt=ChatPromptTemplate.from_messages(

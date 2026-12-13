@@ -1,10 +1,12 @@
 import json
 import os
+from functools import lru_cache
 import urllib.error
 import urllib.request
 
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
+from config.settings import provider_key
 
 load_dotenv()
 
@@ -73,43 +75,47 @@ def _select_ollama_model() -> str | None:
     return completion_models[0] if completion_models else None
 
 
-def get_llm():
-    openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if openai_api_key and openai_api_key != "YOUR_API_KEY":
+@lru_cache(maxsize=4)
+def _ollama_client(model: str, base_url: str, temperature: float):
+    from langchain_ollama import ChatOllama
+    return ChatOllama(model=model, base_url=base_url, temperature=temperature)
+
+
+def get_llm(temperature: float = 0.2, schema: dict | None = None):
+    openai_api_key = provider_key("OPENAI_API_KEY")
+    if openai_api_key:
         model_name = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        return ChatOpenAI(
+        model = ChatOpenAI(
             model=model_name,
             api_key=openai_api_key,
-            temperature=0.2,
+            temperature=temperature,
         )
+        if schema:
+            return model.bind(response_format={"type": "json_schema", "json_schema": {
+                "name": "transcript_response", "strict": True, "schema": schema,
+            }})
+        return model
 
     ollama_model = _select_ollama_model()
     if ollama_model:
         try:
-            from langchain_ollama import ChatOllama
+            model = _ollama_client(ollama_model, _ollama_base_url(), temperature)
+            return model.bind(format=schema) if schema else model
         except ImportError:
             print("Notice: langchain-ollama is not installed; skipping Ollama fallback.")
-        else:
-            return ChatOllama(
-                model=ollama_model,
-                base_url=_ollama_base_url(),
-                temperature=0.2,
-            )
 
-    mistral_api_key = (os.getenv("MISTRAL_API_KEY") or "").strip()
+    mistral_api_key = provider_key("MISTRAL_API_KEY")
     if mistral_api_key:
         try:
             from langchain_mistralai import ChatMistralAI
         except ImportError:
             print("Notice: langchain-mistralai is not installed; skipping Mistral fallback.")
         else:
-            return ChatMistralAI(
+            model = ChatMistralAI(
                 model=os.getenv("MISTRAL_MODEL", "mistral-small-latest"),
                 api_key=mistral_api_key,
-                temperature=0.2,
+                temperature=temperature,
             )
+            return model.bind(response_format={"type": "json_object"}) if schema else model
 
-    return ChatOpenAI(
-        model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-        temperature=0.2,
-    )
+    raise RuntimeError("Configure an OpenAI or Mistral API key, or start a local Ollama model.")

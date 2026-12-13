@@ -1,10 +1,14 @@
 import os
+import math
+import re
+from collections import Counter
 import chromadb
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
+from config.settings import provider_key
 
 load_dotenv()
 
@@ -15,8 +19,8 @@ os.makedirs(CHROMA_PATH, exist_ok=True)
 
 
 def get_embedding():
-    openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if openai_api_key and openai_api_key != "YOUR_API_KEY":
+    openai_api_key = provider_key("OPENAI_API_KEY")
+    if openai_api_key:
         embedding_model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
         return OpenAIEmbeddings(
             model=embedding_model,
@@ -44,7 +48,7 @@ def get_chroma_client():
     if _chroma_client_cache is not _UNSET:
         return _chroma_client_cache
 
-    api_key = (os.getenv("CHROMA_API_KEY") or os.getenv("Vector_DB") or "").strip()
+    api_key = provider_key("CHROMA_API_KEY") or provider_key("Vector_DB")
     tenant = (os.getenv("CHROMA_TENANT") or "52fb452f-1e38-40f1-a701-d99c7dd5eecc").strip()
     database = (os.getenv("CHROMA_DATABASE") or "RAG").strip()
 
@@ -62,85 +66,74 @@ def get_chroma_client():
     except Exception as e:
         # Transient network/auth blip: don't cache, so the next request retries
         # instead of being stuck on the local store for the whole process life.
-        print(f"Warning: Failed to connect to Chroma CloudClient ({e}). Falling back to local persistent store.")
+        print(f"Chroma Cloud unavailable ({type(e).__name__}). Using the local persistent store.")
         return None
 
     _chroma_client_cache = client
     return client
 
 
-def delete_vector_store():
-    """
-    Deletes the current transcript collection in Chroma DB (Cloud or Local)
-    so conversation history and document vectors are completely wiped out when conversation ends.
-    """
-    client = get_chroma_client()
+# The API serializes changes to its one active analysis. Stage the next index
+# in the other slot so failed embeddings cannot invalidate the current chat.
+_active_store = None
+_active_name = None
+_indexed_docs = []
+
+
+def _client():
+    return get_chroma_client() or chromadb.PersistentClient(path=CHROMA_PATH)
+
+
+def _drop_if_present(client, name):
     try:
-        if client:
-            try:
-                client.delete_collection(COLLECTION_NAME)
-            except Exception as e:
-                # Raised when the collection doesn't exist yet -> nothing to drop.
-                print(f"Note: Chroma collection '{COLLECTION_NAME}' not deleted ({e}).")
-        else:
-            embeddings = get_embedding()
-            vs = Chroma(
-                persist_directory=CHROMA_PATH,
-                collection_name=COLLECTION_NAME,
-                embedding_function=embeddings,
-            )
-            vs.delete_collection()
-    except Exception as e:
-        print(f"Note: Vector store deletion notice: {e}")
+        client.delete_collection(name)
+    except chromadb.errors.NotFoundError:
+        pass
+
+
+def delete_vector_store():
+    global _active_store, _active_name, _indexed_docs
+    if _active_store is None:
+        client = _client()
+        for name in (COLLECTION_NAME, f"{COLLECTION_NAME}_next"):
+            _drop_if_present(client, name)
+    else:
+        _active_store.delete_collection()
+    _active_store = _active_name = None
+    _indexed_docs = []
 
 
 def build_vector_store(transcript: str):
-    # Always delete existing conversation collection first so old embeddings are deleted
-    delete_vector_store()
-
+    global _active_store, _active_name, _indexed_docs
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50,
+        chunk_size=500, chunk_overlap=50, add_start_index=True,
+        separators=["\n\n", "\n", r"(?<=[.!?。！？])\s+", " ", ""], is_separator_regex=True,
     )
-    chunks = splitter.split_text(transcript)
-    docs = [
-        Document(page_content=chunk, metadata={'chunk_index': i})
-        for i, chunk in enumerate(chunks)
-    ]
+    docs = splitter.create_documents([transcript])
+    for index, doc in enumerate(docs):
+        doc.metadata["chunk_index"] = index
+    name = f"{COLLECTION_NAME}_next" if _active_name == COLLECTION_NAME else COLLECTION_NAME
+    client = _client()
     embeddings = get_embedding()
-    client = get_chroma_client()
-
-    if client:
-        vector_store = Chroma.from_documents(
-            documents=docs,
-            embedding=embeddings,
-            collection_name=COLLECTION_NAME,
-            client=client,
-        )
-    else:
-        vector_store = Chroma.from_documents(
-            documents=docs,
-            embedding=embeddings,
-            collection_name=COLLECTION_NAME,
-            persist_directory=CHROMA_PATH,
-        )
-    return vector_store
+    _drop_if_present(client, name)
+    try:
+        staged = Chroma.from_documents(docs, embeddings, client=client, collection_name=name)
+        if _active_store is not None:
+            _active_store.delete_collection()
+        else:
+            # A process restart can leave the second slot on disk.
+            _drop_if_present(client, f"{COLLECTION_NAME}_next")
+    except Exception:
+        _drop_if_present(client, name)
+        raise
+    _active_store, _active_name, _indexed_docs = staged, name, docs
+    return staged
 
 
 def load_vector_store() -> Chroma:
-    embeddings = get_embedding()
-    client = get_chroma_client()
-    if client:
-        return Chroma(
-            client=client,
-            collection_name=COLLECTION_NAME,
-            embedding_function=embeddings,
-        )
-    return Chroma(
-        persist_directory=CHROMA_PATH,
-        collection_name=COLLECTION_NAME,
-        embedding_function=embeddings,
-    )
+    if _active_store is not None:
+        return _active_store
+    return Chroma(client=_client(), collection_name=COLLECTION_NAME, embedding_function=get_embedding())
 
 
 def get_retriever(vector_store: Chroma, k: int = 4):
@@ -156,7 +149,41 @@ def search_vector_store(query, k=4):
     return retriever.invoke(query)
 
 
+def lexical_ranking(query, texts):
+    """BM25 rank positions for passages containing terms from the question."""
+    terms = set(re.findall(r"\w+", query.casefold()))
+    counts = [Counter(re.findall(r"\w+", text.casefold())) for text in texts]
+    lengths = [count.total() for count in counts]
+    if not sum(lengths):
+        return []
+    avg_length = sum(lengths) / len(lengths)
+    frequencies = Counter(term for count in counts for term in terms.intersection(count))
+    scores = []
+    for index, count in enumerate(counts):
+        score = 0.0
+        normalization = 1.2 * (0.25 + 0.75 * lengths[index] / avg_length)
+        for term in terms.intersection(count):
+            df = frequencies[term]
+            idf = math.log1p((len(counts) - df + 0.5) / (df + 0.5))
+            score += idf * count[term] * 2.2 / (count[term] + normalization)
+        if score:
+            scores.append((index, score))
+    return [index for index, _ in sorted(scores, key=lambda pair: -pair[1])]
+
+
 def hybrid_search(query, k=4, weight=0.5):
-    vector_store = load_vector_store()
-    retriever = get_retriever(vector_store, k)
-    return retriever.invoke(query)
+    store = load_vector_store()
+    corpus = _indexed_docs
+    if not corpus:
+        rows = store.get(include=["documents", "metadatas"])
+        corpus = [Document(page_content=text, metadata=meta) for text, meta in zip(rows["documents"], rows["metadatas"])]
+    dense = store.similarity_search(query, k=k * 2)
+    sparse = lexical_ranking(query, [doc.page_content for doc in corpus])[:k * 2]
+    scores = Counter()
+    docs = {}
+    for ranking, share in ((dense, weight), ([corpus[i] for i in sparse], 1 - weight)):
+        for rank, doc in enumerate(ranking, 1):
+            key = doc.metadata["chunk_index"]
+            docs[key] = doc
+            scores[key] += share / (60 + rank)
+    return [docs[key] for key, _ in scores.most_common(k)]

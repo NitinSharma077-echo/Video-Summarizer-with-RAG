@@ -10,6 +10,27 @@ the results page.
 - **Live backend (API):** https://video-summarizer-with-rag-backend1.onrender.com
 - **API docs (Swagger):** https://video-summarizer-with-rag-backend1.onrender.com/docs
 
+## Run the local RAG application
+
+With the project dependencies, ffmpeg and Ollama installed, start Ollama and
+install a chat model with `ollama pull qwen2.5:1.5b`. The local transcription
+and embedding providers require `openai-whisper` and `sentence-transformers`
+in the project virtual environment. First use requires downloading their model
+weights unless they are already cached.
+
+From the project root on Windows, build the interface and start the studio.
+
+```powershell
+npm.cmd --prefix frontend run build
+.\venv\Scripts\python.exe main.py --local
+```
+
+Open [the local studio](http://127.0.0.1:8000). Upload a recording, ask a
+question, then expand **Transcript evidence** under the answer. Selecting a
+passage opens the transcript and highlights the exact quotation. The report
+URL reopens the active analysis after a refresh. The server supports one
+active recording, and report links expire on replacement, reset or restart.
+
 ---
 
 ## Table of contents
@@ -100,13 +121,13 @@ into action items, researchers skimming talks/podcasts, and anyone who wants to
    4. INDEX                           ▼
       config/vector_store.py → split transcript (500/50) → embed (text-embedding-3-small)
                              → store in Chroma (Cloud if CHROMA_API_KEY, else local)
-                             → the PREVIOUS collection is deleted first
+                             → switch to the new index after the write succeeds
                                       │
    5. RESPOND                         ▼
       JSON: { title, summary, key_points, action_items, key_moments, media_available }
                                       │
    6. CHAT (later calls)              ▼
-      config/ragEngine.py → retrieve top-4 chunks → stuff into prompt → LLM → answer
+      config/ragEngine.py → retrieve chunks → select evidence → answer with transcript quotations
                                       │
    7. EXPORT                          ▼
       config/pdf_export.py → reportlab builds a PDF of title/summary/points/transcript
@@ -138,7 +159,7 @@ full transcription pipeline.
 
 ```
 frontend/  (React 19 + Vite 8, static site)
-  └─ src/App.jsx ── axios ──▶ API_URL resolved by resolveApiBase()
+  └─ src/App.jsx ── axios ──▶ configured API address or host fallback
         • VITE_API_URL (build-time) wins
         • localhost            → "/api" (Vite dev proxy → 127.0.0.1:8000)
         • *.onrender.com       → https://video-summarizer-with-rag-backend1.onrender.com
@@ -170,8 +191,7 @@ external services
 - **Separation of concerns.** Every capability (audio, STT, summarize, extract,
   embed, retrieve, LLM, PDF) is its own module with a small public function.
 - **Graceful degradation.** Missing API key or package → fall back, don't crash.
-- **Idempotent indexing.** Building a vector store always deletes the previous
-  collection first, so chat never mixes two videos.
+- **Idempotent indexing.** Indexing stages the next transcript in its own collection. Chat switches over after the write succeeds.
 
 ---
 
@@ -219,12 +239,12 @@ video summarize/
 │  ├─ index.html               ← SPA entry, <title>Video Insight Studio</title>
 │  ├─ vite.config.js           ← build outDir=build, dev proxy → 127.0.0.1:8000
 │  ├─ package.json             ← React 19, Vite 8, axios, lucide-react, oxlint
-│  ├─ .env.production          ← VITE_API_URL baked into the production bundle
+│  ├─ .env.production          ← optional production API override
 │  ├─ .oxlintrc.json           ← lint rules (react hooks, only-export-components)
 │  └─ src/
 │     ├─ main.jsx              ← React root render
 │     ├─ App.jsx               ← the entire UI + API calls
-│     ├─ App.css               ← dark theme styling
+│     ├─ App.css               ← responsive studio and report layouts
 │     └─ index.css             ← base/reset styles
 ├─ requirements.txt            ← Python dependencies (no torch — see notes)
 ├─ Dockerfile                  ← python:3.11-slim + ffmpeg, runs uvicorn
@@ -327,10 +347,8 @@ Items", "Key Moments").
   `CHROMA_API_KEY` is set (cached for the process); returns `None` to signal
   "use the local persistent store at `CHROMA_PATH` (`vector_store/`)". A
   transient cloud failure is **not** cached, so the next request retries.
-- **`delete_vector_store()`** — drops the `transcript_collection` (cloud or local).
-- **`build_vector_store(transcript)`** — **deletes the old collection first**,
-  splits the transcript (`chunk_size=500, overlap=50`), embeds, and writes to
-  Chroma.
+- **`delete_vector_store()`** — drops the active transcript collection (cloud or local).
+- **`build_vector_store(transcript)`** — splits the transcript (`chunk_size=500, overlap=50`), writes a replacement collection, then retires the previous index.
 - **`load_vector_store()` / `get_retriever(k=4)` / `search_vector_store()`** —
   read side for the RAG chain (similarity search, top‑4).
 
@@ -339,13 +357,16 @@ through here; re‑analyzing a video rebuilds it from scratch.
 
 ### `config/ragEngine.py` — RAG chat
 
-- **`load_rag_chain()`** — `{"context": retriever | format_docs, "question":
-  passthrough} | ChatPromptTemplate | llm | StrOutputParser`.
-- **`rag_answer(query)` → `rag_query(query)`** — the function `main.py` calls for
-  `/chat`.
-
-**Use case:** answer a user question using only the retrieved transcript chunks
-as context ("grounded" answering).
+Chroma vector similarity and BM25 keyword search rank transcript passages.
+Reciprocal rank fusion combines their rankings and returns up to four passages
+for the question. When the browser sends a
+previous turn, a second search retrieves up to two additional passages to
+resolve follow-up references. The model copies supporting quotations. The
+server matches them against the transcript and includes the adjacent sentences
+from the same passage so a pronoun or a follow-up detail retains its context.
+A separate model call checks whether the candidate answer supplies the
+requested detail using those quotations. The UI receives the exact text and
+character offset of each evidence passage when that check passes.
 
 ### `config/llm.py` — provider switch
 
@@ -354,7 +375,7 @@ as context ("grounded" answering).
   2. **Ollama** `ChatOllama(...)` if a configured/installed model is found and
      `DISABLE_OLLAMA` is not truthy (import is lazy — missing package just skips).
   3. **Mistral** `ChatMistralAI(...)` if `MISTRAL_API_KEY` set (import is lazy).
-  4. Bare `ChatOpenAI(...)` (will error at call time without a key).
+  4. Raises a configuration error when no provider is available.
 - Helper functions probe `http://localhost:11434/api/tags` to see which Ollama
   models are actually installed.
 
@@ -375,8 +396,9 @@ memory — no temp file.
 
 - **`configure_ffmpeg()` / `get_ffmpeg_binary()`** — locate ffmpeg (env var, WinGet
   path, or `PATH`).
-- **`download_youtube_audio(url)`** — yt‑dlp `bestaudio/best` → `FFmpegExtractAudio`
-  → mp3 @192k into `downloads/<id>.mp3` (cached by video id).
+- **`download_youtube_audio(url)`** downloads the best available audio to a staging
+  directory, converts it to MP3 with ffmpeg when needed, and publishes the
+  completed file under `downloads/<URL hash>.mp3`.
 - **`get_youtube_transcript(url)`** — reads `subtitles` / `automatic_captions`
   from yt‑dlp metadata, prefers `json3` then falls back to WebVTT, cleans tags,
   caches `downloads/<id>_transcript.txt`. If yt‑dlp itself is blocked, it retries
@@ -406,11 +428,11 @@ uniform WAV chunks ready for Whisper".
 |------|---------|
 | `frontend/index.html` | SPA shell; `<div id="root">`; sets the page title |
 | `frontend/src/main.jsx` | `createRoot(...).render(<App/>)` in `StrictMode` |
-| `frontend/src/App.jsx` | **the whole app**: `resolveApiBase()`, upload/URL modes, drag‑and‑drop, `axios` calls with upload‑progress, results cards, PDF/media download links, RAG chat panel, "End Conversation & New Session" (`POST /reset`) |
-| `frontend/src/App.css` | dark theme, responsive grid (results + sticky chat) |
-| `frontend/src/index.css` | reset + `color-scheme: dark` |
+| `frontend/src/App.jsx` | Upload and URL forms, progress, report and transcript tabs, downloads, chat, and session reset |
+| `frontend/src/App.css` | responsive studio, report, and chat layouts |
+| `frontend/src/index.css` | shared typography, colors, and focus styles |
 | `frontend/vite.config.js` | `build.outDir = "build"`; dev‑server proxy for `/api`, `/upload`, `/process`, `/chat`, `/reset`, `/download` → `http://127.0.0.1:8000` |
-| `frontend/.env.production` | `VITE_API_URL=https://…-backend1.onrender.com` — inlined by `vite build` |
+| `frontend/.env.production` | Optional API override for production builds |
 | `frontend/package.json` | scripts: `dev`, `build`, `lint`, `preview` |
 
 ### Ops / config files
@@ -439,7 +461,7 @@ uniform WAV chunks ready for Whisper".
    - `process_start()` → `create_wav_chunks()` (ffmpeg).
    - `transcribe_all()` → OpenAI `whisper-1` per chunk → `cleanup_chunks()`.
    - `generate_title`, `summarize`, `extract_*` (LLM calls).
-   - `build_vector_store()` — old collection dropped, new one written.
+   - `build_vector_store()` writes the replacement collection, then drops the previous one.
    - `_cleanup_previous_media(keep_path=path)` — old media file removed.
    - `SESSION` updated.
 5. On **any** exception the just‑uploaded file is deleted and a 500 (or the
@@ -459,9 +481,11 @@ uniform WAV chunks ready for Whisper".
 ### C. Ask a question — `POST /chat` with `{"query": "..."}`
 
 1. 400 if `SESSION["transcript"]` is empty.
-2. `rag_answer(query)` → `load_rag_chain()` → retriever pulls top‑4 chunks from
-   Chroma → prompt `{context, question}` → LLM → string.
-3. Response: `{"answer": "..."}`.
+2. `answer_with_sources()` retrieves passages and selects supporting sentences.
+3. The response includes `answer`, `grounded`, and `sources`. Each source has a
+   one-based `passage`, its verbatim `quote`, and a zero-based Unicode character
+   offset `start` into the original transcript. When the model finds insufficient
+   information, `grounded` is false and `sources` is empty.
 
 ### D. Downloads
 
@@ -483,18 +507,22 @@ Base URL (hosted): `https://video-summarizer-with-rag-backend1.onrender.com`
 | Method & path | Body | Success | Errors |
 |---|---|---|---|
 | `GET /health` | — | `{"status":"ok"}` | — |
-| `POST /process` | `{"url": "https://..."}` | analysis JSON | 500 `{detail}` |
-| `POST /upload` | `multipart/form-data` field `file` | analysis JSON | 400 bad/empty/unsupported, 500 |
-| `POST /chat` | `{"query": "..."}` | `{"answer": "..."}` | 400 no video yet, 500 |
+| `POST /process` | `{"url": "https://..."}` | analysis JSON | 422 invalid URL/media, 503 service unavailable |
+| `POST /upload` | `multipart/form-data` field `file` | analysis JSON | 400 empty/unsupported, 422 unreadable audio, 503 service unavailable |
+| `POST /chat` | `query` and optional `previous_turn` with `question` and `answer` | `answer`, `grounded`, and `sources` | 400 no active analysis, 422 invalid query, 503 service unavailable |
+| `GET /analysis?analysis_id=…` | — | active analysis JSON | 409 expired report |
 | `POST /reset` \| `POST /clear` | — | `{"status":"success","message":"..."}` | — |
 | `GET /download/transcript` | — | `application/pdf` stream | 404 nothing analyzed |
 | `GET /download/media` | — | original file (octet‑stream) | 404 no stored media |
 | `GET /docs` `/redoc` `/openapi.json` | — | FastAPI interactive docs / schema | — |
 
+Chat, both downloads, and reset accept an optional `analysis_id` query parameter. The UI sends the ID returned by analysis. A stale ID receives HTTP 409. Calls without an ID use the active analysis.
+
 **Analysis JSON shape**
 
 ```json
 {
+  "analysis_id": "c1bf7263ce02441a9f302b4723e0ea37",
   "title": "Quarterly Budget Review: Key Decisions Ahead",
   "transcript": "full text ...",
   "summary": "- point one\n- point two ...",
@@ -565,7 +593,7 @@ set per‑service (secrets marked `sync: false`).
 ### Prerequisites
 
 - Python **3.11**
-- Node.js **18+**
+- Node.js **20.19+ (20.x) or 22.12+**
 - **ffmpeg** on your `PATH` (`ffmpeg -version`)
 - An **OpenAI API key** (simplest), or a local Ollama model + optional
   `openai-whisper` install for a fully offline setup.
@@ -583,6 +611,16 @@ uvicorn main:app --reload --port 8000
 ```
 
 Backend is now at `http://127.0.0.1:8000` (`/docs` for Swagger).
+
+Run the workflow regression checks from the project root with
+`python -m unittest discover -s tests -v`. The suite uses an in-memory
+collection and substitutes local fixtures for external model and caption calls.
+
+To include the live RAG evaluation, start Ollama, set
+`$env:RUN_LOCAL_RAG_EVAL='1'` in PowerShell, and run the same command. This
+also tests the installed chat and embedding models against competing storage
+locations, a follow-up question, and a missing fact. The evaluation uses a
+separate in-memory collection.
 
 **Optional — fully offline:** `pip install openai-whisper sentence-transformers torch`
 and leave `OPENAI_API_KEY` unset; the code will use local Whisper + local
@@ -616,9 +654,7 @@ npm run dev                      # http://localhost:5173, proxies /api → 127.0
 1. Push to GitHub, create a Blueprint on Render pointing at the repo.
 2. On the **backend** service set the secrets Render prompts for
    (`OPENAI_API_KEY`, `CHROMA_API_KEY`, optionally `MISTRAL_API_KEY`, `HF_TOKEN`).
-3. The **frontend** picks up `VITE_API_URL` from `render.yaml`; it is also
-   committed in `frontend/.env.production`, and the app has a runtime fallback,
-   so the hosted build talks to the backend even if that env var is missing.
+3. Render supplies `VITE_API_URL` at build time. Without an override, Render hosts use the paired Render backend and local previews use `/api`.
 4. Redeploy the frontend after any backend URL change.
 
 **Resource notes.** The image is kept lean on purpose: `torch`,
@@ -633,9 +669,7 @@ models, use a paid instance type.
 
 - **One active session.** `SESSION` (in `main.py`) holds a single analysis.
   Processing a new video overwrites it.
-- **Old vectors are always removed.** `build_vector_store()` calls
-  `delete_vector_store()` first, so `transcript_collection` only ever contains
-  the current video. Chat can never blend two sources.
+- **Index replacement.** Two collection names alternate. A failed indexing request preserves the current analysis. Session operations run one at a time within the single server process.
 - **Old media files are removed.** `_cleanup_previous_media()` deletes the prior
   `SESSION["media_path"]` — restricted to `uploads/` and `downloads/`, never the
   file about to be served. Runs after a successful analysis and on `/reset`.
@@ -657,8 +691,7 @@ models, use a paid instance type.
 - **CORS is fully open** (`allow_origins=["*"]`, no credentials). Fine for a
   public demo API; tighten to the known frontend origin for production.
 - **Secrets live in `.env`** (git‑ignored) and Render secret env vars. Never
-  commit real keys; `frontend/.env.production` intentionally contains only the
-  **public** backend URL, not a secret.
+  commit real keys. Values prefixed with `VITE_` are public in the browser.
 - **Uploads** are size‑unbounded in code — a very large file can exhaust disk /
   memory / time on a small instance. Add a max‑size check + a queue for real use.
 - **SSRF surface:** `/process` will fetch arbitrary URLs via yt‑dlp. Acceptable
@@ -696,7 +729,7 @@ models, use a paid instance type.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Frontend "works" but nothing reaches the backend | Bundle built without `VITE_API_URL` → calls `/api` on the static host | Ensure `frontend/.env.production` is committed (it is) and rebuild; the runtime `*.onrender.com` fallback also covers this |
+| Frontend "works" but nothing reaches the backend | Bundle built without `VITE_API_URL` → calls `/api` on the static host | Set `VITE_API_URL` on the static host and rebuild. Render hosts also have a runtime fallback |
 | `ERROR: [youtube] …: Sign in to confirm you're not a bot` (HTTP 422) | YouTube blocks yt‑dlp from datacenter IPs (common on Render) | The app now retries with alternate player clients and `youtube-transcript-api`. If it still fails: **upload the file directly**, or set `YTDLP_COOKIES_CONTENT` on the backend to a logged‑in browser's exported `cookies.txt` (see the yt‑dlp cookies wiki). Cookies expire — refresh periodically. |
 | `ffmpeg` not found | Not on `PATH` / not in image | Install ffmpeg locally; the Docker image already includes it |
 | 500 "Could not extract any speech" | Silent/music‑only media, or captions empty | Try a different file/URL |
@@ -739,9 +772,8 @@ The hosted frontend silently not reaching the backend. `API_URL` was
 `import.meta.env.VITE_API_URL || '/api'`, but the production bundle was built
 without that env var, so it called `/api` on the static host, which the SPA
 rewrite turned into `index.html`. axios "succeeded" with an HTML body. Fix:
-commit `frontend/.env.production` so `vite build` always inlines the URL, **and**
-add a runtime `resolveApiBase()` that derives the backend from the hostname for
-any `*.onrender.com` origin — belt and suspenders.
+set `VITE_API_URL` during the Render build and use a hostname fallback. The UI
+also checks that the response contains a transcript.
 
 **Q. What would you change with more time?**
 Per‑session isolation with a real datastore, a background job queue with progress
@@ -757,8 +789,7 @@ vector DB. A dict keeps the moving parts minimal. The obvious upgrade is a
 per session.
 
 **Q. How do you make sure chat about video B never uses video A's content?**
-`build_vector_store()` calls `delete_vector_store()` before writing, so the
-`transcript_collection` is always exactly one video. `_cleanup_previous_media()`
+`build_vector_store()` builds the new index separately and swaps it in after success. `_cleanup_previous_media()`
 similarly removes the old media file. `/reset` wipes both plus the session dict.
 
 **Q. `main.py` vs `app/main.py` — why both?**
@@ -783,9 +814,8 @@ you parallelize later. 5 minutes at 16 kHz mono is a good size/accuracy balance;
 **Q. Explain the RAG flow here precisely.**
 Index time: `RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)` →
 `OpenAIEmbeddings("text-embedding-3-small")` → Chroma collection. Query time:
-`get_retriever(k=4)` does a similarity search, `format_docs` joins the 4 chunks
-with blank lines, the prompt is `{context, question}`, then `llm |
-StrOutputParser`. It is "stuff" style — no map‑reduce over retrieved docs.
+vector similarity and keyword search retrieve transcript passages. The model
+selects quotations and answers from the ones matched to the transcript.
 
 **Q. Why `chunk_size=500` / `overlap=50`?**
 Small chunks give sharper retrieval for Q&A (less irrelevant text per hit) at the
@@ -794,10 +824,10 @@ retrievable. For summarization a *larger* 1000/200 split is used because there
 the goal is coverage, not pinpoint recall.
 
 **Q. How would you reduce hallucination?**
-Add a system instruction to answer only from context and say "not in the
-transcript" otherwise; return the source chunks alongside the answer; raise `k`
-and add a re‑ranker; add a groundedness check. Currently the prompt is minimal,
-so this is the first thing I'd harden.
+The answer generator receives quotations verified against retrieved transcript
+text. The user can inspect them directly. Further evaluation should check
+whether a quotation actually supports an answer, since exact text matching
+only verifies the quotation's origin.
 
 **Q. `k=4` — trade‑offs?**
 Higher `k` = more recall but more tokens, cost, latency, and noise that can
@@ -805,9 +835,9 @@ distract the model. 4 is fine for short transcripts; for long ones I'd add
 MMR/diversity and a re‑ranking step.
 
 **Q. Why a vector DB instead of keyword search?**
-Users ask semantically ("what did they decide about the budget?") not lexically.
-Embeddings match meaning. A hybrid (BM25 + vectors) would be even better; there's
-a `hybrid_search` stub that currently just does vector search.
+Vector retrieval helps with paraphrases. BM25 gives exact terms, such as a
+project name, a second route into the results. The application combines both
+rankings before it selects evidence.
 
 **Q. Embedding model choice?**
 `text-embedding-3-small` — 1536‑dim, cheap, strong quality, no local compute.
@@ -824,8 +854,8 @@ into one final bullet list (reduce). The trade‑off is that very long videos ar
 *sampled*, not fully covered — a hierarchical reduce would be the upgrade.
 
 **Q. Why LCEL (`prompt | llm | parser`)?**
-Composable, streamable, and each stage is testable in isolation. The retriever
-plugs in as `{"context": retriever | format_docs, "question": RunnablePassthrough()}`.
+The retrieval, evidence selection and answer generation stages can each be
+tested in isolation.
 
 **Q. How are providers swapped?**
 `config/llm.py:get_llm()` picks OpenAI, then Ollama (only if a model is actually
@@ -907,7 +937,7 @@ Handlers re‑raise `HTTPException` as‑is and wrap everything else as
 ### Frontend / React
 
 **Q. How does the frontend find the backend?**
-`resolveApiBase()`: explicit `VITE_API_URL` wins; on `localhost`/`127.0.0.1` it
+An explicit `VITE_API_URL` wins; on `localhost`/`127.0.0.1` it
 returns `/api` (the Vite dev proxy forwards to `127.0.0.1:8000`); on any
 `*.onrender.com` host it returns the backend's Render URL; else `/api`. This is
 why the hosted app works even if the build‑time env var is missing.
@@ -963,10 +993,7 @@ also removes the local model download entirely.
 injects `PORT`; local default is 10000 in Docker, 8000 via `python main.py`.
 
 **Q. How is the frontend→backend URL managed across environments?**
-Dev: Vite proxy to `127.0.0.1:8000`. Prod: `VITE_API_URL` in `render.yaml` **and**
-committed in `frontend/.env.production` so a plain `vite build` is correct, **and**
-a runtime hostname fallback. Three layers so a misconfigured dashboard can't
-break it.
+Local development and preview use the Vite proxy to `127.0.0.1:8000`. Render supplies `VITE_API_URL` at build time and has a runtime hostname fallback.
 
 **Q. CORS setup and would you keep it?**
 `allow_origins=["*"], allow_credentials=False` — fine for a public demo API. For

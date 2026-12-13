@@ -1,6 +1,7 @@
 import os
 from dotenv import load_dotenv
 from openai import OpenAI
+from config.settings import provider_key
 
 load_dotenv()
 
@@ -19,8 +20,8 @@ def load_local_model():
 
 
 def transcribe_chunk(chunk_path: str, translate: bool = False) -> dict:
-    openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
-    if openai_api_key and openai_api_key != "YOUR_API_KEY":
+    openai_api_key = provider_key("OPENAI_API_KEY")
+    if openai_api_key:
         try:
             client = OpenAI(api_key=openai_api_key)
             with open(chunk_path, "rb") as audio_file:
@@ -36,7 +37,7 @@ def transcribe_chunk(chunk_path: str, translate: bool = False) -> dict:
                     )
                 return {"text": response.text}
         except Exception as e:
-            print(f"OpenAI Whisper API notice: {e}. Attempting fallback to local model...")
+            print(f"Cloud transcription unavailable ({type(e).__name__}). Attempting the local model.")
 
     model = load_local_model()
     result = model.transcribe(chunk_path, task="transcribe" if not translate else "translate")
